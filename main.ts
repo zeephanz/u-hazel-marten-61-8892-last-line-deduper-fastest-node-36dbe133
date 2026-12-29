@@ -1,69 +1,82 @@
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-
-// Last-line deduper: walk the bytes backwards so the first time a line is
-// met is its last occurrence. Kept lines are copied into the output buffer
-// from its end, so they land in last-occurrence order with no second pass.
-// An open-addressing table maps a line hash to the kept line's start; a
-// parallel tag byte per slot is read first, so most probes never touch the
-// stored line's bytes. Equality is always verified byte for byte, so hash
-// collisions (including the seeded 32-bit ones) only cost a comparison.
-const dir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const name = readdirSync(dir)[0];
-const buf = readFileSync(dir + "/" + name);
-const n = buf.length;
-const outPath = (process.env.MAKEFUN_OUTPUT_DIR || "/output") + "/" + name.slice(0, -3) + ".out";
-
-if (buf.indexOf(10) === n - 1) {
-  // A single line is its own answer.
+// Last-Line Deduper: keep each distinct line once, at its last occurrence,
+// in the order of those last occurrences. Byte-exact: a line ends at LF
+// only; nothing is trimmed, decoded, or case-folded.
+//
+// Walk the file backwards line by line. An open-addressing table in typed
+// arrays (keeper offset + FNV-1a hash per slot) remembers every distinct
+// line met so far, which is exactly the lines whose last occurrence lies
+// in the part already walked. A line met for the first time on this walk
+// is a keeper and is compacted in place into the tail of the same buffer,
+// so the answer is one contiguous slice at the end. The table stores each
+// keeper's tail offset, which later copies never overwrite, and every
+// hash hit is verified against all the line's bytes plus its terminating
+// LF, so a hash collision can never merge two different lines. If the
+// table ever fills past 80% the run restarts with a table four times
+// larger, so distinct-heavy inputs stay fast instead of probing forever.
+import { readFileSync, writeFileSync, readdirSync } from "node:fs";
+const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const name = readdirSync(inDir)[0];
+const outPath = outDir + "/" + name.replace(/\.in$/, ".out");
+let buf = readFileSync(inDir + "/" + name);
+if (buf.length === 0) {
   writeFileSync(outPath, buf);
 } else {
-  let size = 1024;
-  while (size < n / 4) size <<= 1;
-  const table = new Int32Array(size);
-  const tags = new Uint8Array(size);
-  const mask = size - 1;
-  const out = Buffer.allocUnsafe(n);
-  let wp = n;
+  if (buf[buf.length - 1] !== 10) buf = Buffer.concat([buf, Buffer.from([10])]);
+  const n = buf.length;
+  let cap = 1024;
+  while (cap < n / 8 && cap < 4194304) cap <<= 1;
+  for (;;) {
+    try {
+      const w = dedup(buf, cap);
+      writeFileSync(outPath, buf.subarray(w));
+      break;
+    } catch (e) {
+      if (e !== "grow") throw e;
+      cap <<= 2;
+      buf = readFileSync(inDir + "/" + name);
+      if (buf[buf.length - 1] !== 10) buf = Buffer.concat([buf, Buffer.from([10])]);
+    }
+  }
+}
+function dedup(buf, cap) {
+  const n = buf.length;
+  const mask = cap - 1;
+  const growAt = (cap * 0.8) | 0;
+  const offs = new Int32Array(cap).fill(-1);
+  const hashes = new Uint32Array(cap);
+  let count = 0;
+  let w = n;
   let end = n - 1;
   while (end >= 0) {
-    let h = 2166136261;
-    let i = end - 1;
-    while (i >= 0) {
-      const b = buf[i];
-      if (b === 10) break;
-      h = Math.imul(h ^ b, 16777619);
-      i--;
-    }
-    const start = i + 1;
-    const len = end - start;
-    h = Math.imul(h ^ len, 2654435761);
-    const tag = ((h >>> 24) | 1) & 255;
-    h ^= h >>> 16;
-    let slot = h & mask;
+    let nl = end - 1;
+    while (nl >= 0 && buf[nl] !== 10) nl--;
+    const s = nl + 1;
+    const len = end - s;
+    let h = 2166136261 ^ len;
+    for (let i = s; i < end; i++) { h ^= buf[i]; h = Math.imul(h, 16777619); }
+    h >>>= 0;
+    let idx = h & mask;
+    let found = false;
     for (;;) {
-      const t = tags[slot];
-      if (t === 0) {
-        tags[slot] = tag;
-        table[slot] = start + 1;
-        wp -= len + 1;
-        if (len < 64) {
-          for (let j = 0; j <= len; j++) out[wp + j] = buf[start + j];
-        } else {
-          buf.copy(out, wp, start, end + 1);
-        }
-        break;
+      const o = offs[idx];
+      if (o === -1) break;
+      if (hashes[idx] === h && buf[o + len] === 10) {
+        let eq = true;
+        for (let i = 0; i < len; i++) if (buf[o + i] !== buf[s + i]) { eq = false; break; }
+        if (eq) { found = true; break; }
       }
-      if (t === tag) {
-        const st = table[slot] - 1;
-        if (buf[st + len] === 10) {
-          let j = 0;
-          while (j < len && buf[st + j] === buf[start + j]) j++;
-          if (j === len) break;
-        }
-      }
-      slot = (slot + 1) & mask;
+      idx = (idx + 1) & mask;
     }
-    end = i;
+    if (!found) {
+      if (count >= growAt) throw "grow";
+      count++;
+      w -= len + 1;
+      for (let i = len; i >= 0; i--) buf[w + i] = buf[s + i];
+      offs[idx] = w;
+      hashes[idx] = h;
+    }
+    end = nl;
   }
-  writeFileSync(outPath, out.subarray(wp));
+  return w;
 }
