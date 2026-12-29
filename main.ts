@@ -1,93 +1,69 @@
-// Last-Line Deduper: one backward byte walk, exact-compare hash table,
-// keep-bitmap, one forward compaction pass. No line is ever decoded, so
-// comparison is byte-exact for every UTF-8 line, BOMs included.
-const fs = require("node:fs");
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const name = fs.readdirSync(inputDir)[0];
-const b = fs.readFileSync(inputDir + "/" + name);
-const n = b.length;
+// Last-line deduper: walk the bytes backwards so the first time a line is
+// met is its last occurrence. Kept lines are copied into the output buffer
+// from its end, so they land in last-occurrence order with no second pass.
+// An open-addressing table maps a line hash to the kept line's start; a
+// parallel tag byte per slot is read first, so most probes never touch the
+// stored line's bytes. Equality is always verified byte for byte, so hash
+// collisions (including the seeded 32-bit ones) only cost a comparison.
+const dir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const name = readdirSync(dir)[0];
+const buf = readFileSync(dir + "/" + name);
+const n = buf.length;
+const outPath = (process.env.MAKEFUN_OUTPUT_DIR || "/output") + "/" + name.slice(0, -3) + ".out";
 
-// Open-addressing table, sized from the file so the load stays low.
-// A slot holds ((start + 1) << 4) | min(length, 15); 0 means empty.
-// The hash only picks a slot: a candidate is accepted as the same line
-// only after every byte compares equal, so hash collisions (including
-// lines crafted to collide under common 32-bit hashes) stay correct.
-let cap = 16;
-while (cap < n / 2) cap *= 2;
-const mask = cap - 1;
-const shift = 32 - Math.log2(cap);
-const table = new Int32Array(cap);
-const keep = new Uint8Array(n);
-let keptBytes = 0;
-
-// Walk the bytes from the end. Hashing each line's bytes as they pass
-// means the first time a line is met is its last occurrence: mark that
-// copy to keep, drop every earlier copy. Lines met again probe the
-// table and compare byte for byte against the kept copy.
-let length = 0;
-let hash = 0x811c9dc5 | 0;
-for (let i = n - 2; i >= -1; i--) {
-  const c = i >= 0 ? b[i] : 10;
-  if (c !== 10) {
-    length++;
-    hash = Math.imul(hash ^ c, 2654435761);
-    continue;
-  }
-  const start = i + 1;
-  let slot = (hash ^ (length * 97)) >>> shift;
-  for (;;) {
-    const v = table[slot];
-    if (v === 0) {
-      table[slot] = ((start + 1) << 4) | (length < 15 ? length : 15);
-      keep[start] = 1;
-      keptBytes += length + 1;
-      break;
+if (buf.indexOf(10) === n - 1) {
+  // A single line is its own answer.
+  writeFileSync(outPath, buf);
+} else {
+  let size = 1024;
+  while (size < n / 4) size <<= 1;
+  const table = new Int32Array(size);
+  const tags = new Uint8Array(size);
+  const mask = size - 1;
+  const out = Buffer.allocUnsafe(n);
+  let wp = n;
+  let end = n - 1;
+  while (end >= 0) {
+    let h = 2166136261;
+    let i = end - 1;
+    while (i >= 0) {
+      const b = buf[i];
+      if (b === 10) break;
+      h = Math.imul(h ^ b, 16777619);
+      i--;
     }
-    const otherStart = (v >> 4) - 1;
-    const otherLength = v & 15;
-    let same = false;
-    if (otherLength < 15) {
-      if (otherLength === length) {
-        same = true;
-        for (let j = 0; j < length; j++) {
-          if (b[start + j] !== b[otherStart + j]) { same = false; break; }
+    const start = i + 1;
+    const len = end - start;
+    h = Math.imul(h ^ len, 2654435761);
+    const tag = ((h >>> 24) | 1) & 255;
+    h ^= h >>> 16;
+    let slot = h & mask;
+    for (;;) {
+      const t = tags[slot];
+      if (t === 0) {
+        tags[slot] = tag;
+        table[slot] = start + 1;
+        wp -= len + 1;
+        if (len < 64) {
+          for (let j = 0; j <= len; j++) out[wp + j] = buf[start + j];
+        } else {
+          buf.copy(out, wp, start, end + 1);
+        }
+        break;
+      }
+      if (t === tag) {
+        const st = table[slot] - 1;
+        if (buf[st + len] === 10) {
+          let j = 0;
+          while (j < len && buf[st + j] === buf[start + j]) j++;
+          if (j === len) break;
         }
       }
-    } else if (length >= 15) {
-      // Both lines are long: compare until the LF that ends either one;
-      // a shorter line that is a prefix of the other mismatches at its LF.
-      same = true;
-      for (let j = 0; ; j++) {
-        const a = b[start + j];
-        if (a !== b[otherStart + j]) { same = false; break; }
-        if (a === 10) break;
-      }
+      slot = (slot + 1) & mask;
     }
-    if (same) break;
-    slot = (slot + 1) & mask;
+    end = i;
   }
-  length = 0;
-  hash = 0x811c9dc5 | 0;
+  writeFileSync(outPath, out.subarray(wp));
 }
-
-// Compact forward: copy bytes while inside a kept line. If nothing was
-// dropped the input buffer is already the answer.
-let out;
-if (keptBytes === n) {
-  out = b;
-} else {
-  out = Buffer.allocUnsafe(keptBytes);
-  let w = 0;
-  let copying = keep[0];
-  // Branchless: bytes of dropped lines are written over the next kept
-  // byte's slot and then overwritten; w only advances inside kept lines.
-  for (let i = 0; i < n; i++) {
-    const c = b[i];
-    out[w] = c;
-    w += copying;
-    if (c === 10) copying = keep[i + 1];
-  }
-}
-fs.writeFileSync(outputDir + "/" + name.slice(0, -3) + ".out", out);
