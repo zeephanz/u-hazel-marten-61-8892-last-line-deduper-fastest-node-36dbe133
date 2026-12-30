@@ -1,82 +1,104 @@
-// Last-Line Deduper: keep each distinct line once, at its last occurrence,
-// in the order of those last occurrences. Byte-exact: a line ends at LF
-// only; nothing is trimmed, decoded, or case-folded.
-//
-// Walk the file backwards line by line. An open-addressing table in typed
-// arrays (keeper offset + FNV-1a hash per slot) remembers every distinct
-// line met so far, which is exactly the lines whose last occurrence lies
-// in the part already walked. A line met for the first time on this walk
-// is a keeper and is compacted in place into the tail of the same buffer,
-// so the answer is one contiguous slice at the end. The table stores each
-// keeper's tail offset, which later copies never overwrite, and every
-// hash hit is verified against all the line's bytes plus its terminating
-// LF, so a hash collision can never merge two different lines. If the
-// table ever fills past 80% the run restarts with a table four times
-// larger, so distinct-heavy inputs stay fast instead of probing forever.
-import { readFileSync, writeFileSync, readdirSync } from "node:fs";
-const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const name = readdirSync(inDir)[0];
-const outPath = outDir + "/" + name.replace(/\.in$/, ".out");
-let buf = readFileSync(inDir + "/" + name);
-if (buf.length === 0) {
-  writeFileSync(outPath, buf);
+// Last-line deduper: keep each distinct line once, at its last occurrence,
+// in order of last occurrences, byte-exact. Walk backward (first sighting
+// from the end = last occurrence), pack new lines in place toward the tail
+// of the buffer, skip duplicates. Membership: len 1-2 direct byte table,
+// len 3 bitset, len >= 4 open-addressing hash table of packed positions.
+import fs from 'node:fs';
+const name = fs.readdirSync('/input')[0];
+const b = fs.readFileSync('/input/' + name);
+const n = b.length;
+const outPath = '/output/' + name.slice(0, -3) + '.out';
+if (n === 0 || b.indexOf(10) === n - 1) {
+  fs.writeFileSync(outPath, b); // empty or single line: already deduped
 } else {
-  if (buf[buf.length - 1] !== 10) buf = Buffer.concat([buf, Buffer.from([10])]);
-  const n = buf.length;
+  const u = new Uint8Array(b.buffer, b.byteOffset, n);
+  const small = new Uint8Array(65792); // len1: byte; len2: 256 + b0*256 + b1
+  const bits3 = new Uint8Array(1 << 21); // len3: one bit per 24-bit key
   let cap = 1024;
-  while (cap < n / 8 && cap < 4194304) cap <<= 1;
-  for (;;) {
-    try {
-      const w = dedup(buf, cap);
-      writeFileSync(outPath, buf.subarray(w));
-      break;
-    } catch (e) {
-      if (e !== "grow") throw e;
-      cap <<= 2;
-      buf = readFileSync(inDir + "/" + name);
-      if (buf[buf.length - 1] !== 10) buf = Buffer.concat([buf, Buffer.from([10])]);
-    }
-  }
-}
-function dedup(buf, cap) {
-  const n = buf.length;
-  const mask = cap - 1;
-  const growAt = (cap * 0.8) | 0;
-  const offs = new Int32Array(cap).fill(-1);
-  const hashes = new Uint32Array(cap);
+  while (cap < n / 6) cap <<= 1;
+  let mask = cap - 1;
+  let table = new Int32Array(cap); // packed dest + 1, 0 = empty
   let count = 0;
-  let w = n;
-  let end = n - 1;
-  while (end >= 0) {
-    let nl = end - 1;
-    while (nl >= 0 && buf[nl] !== 10) nl--;
-    const s = nl + 1;
-    const len = end - s;
-    let h = 2166136261 ^ len;
-    for (let i = s; i < end; i++) { h ^= buf[i]; h = Math.imul(h, 16777619); }
-    h >>>= 0;
-    let idx = h & mask;
-    let found = false;
-    for (;;) {
-      const o = offs[idx];
-      if (o === -1) break;
-      if (hashes[idx] === h && buf[o + len] === 10) {
-        let eq = true;
-        for (let i = 0; i < len; i++) if (buf[o + i] !== buf[s + i]) { eq = false; break; }
-        if (eq) { found = true; break; }
+  // Double the table, rehashing stored packed lines with the same backward
+  // FNV-1a order the main scan uses.
+  const grow = (u, old) => {
+    const next = new Int32Array(old.length << 1);
+    const m = next.length - 1;
+    for (let s = 0; s < old.length; s++) {
+      const v = old[s];
+      if (v === 0) continue;
+      const dest = v - 1;
+      let e = dest;
+      while (u[e] !== 10) e++;
+      let h = 0x811c9dc5;
+      for (let i = e - 1; i >= dest; i--) h = Math.imul(h ^ u[i], 0x01000193);
+      let idx = (h ^ (h >>> 16)) & m;
+      while (next[idx] !== 0) idx = (idx + 1) & m;
+      next[idx] = v;
+    }
+    return next;
+  };
+  let write = n;
+  let lineEnd = n;
+  while (lineEnd > 0) {
+    // Scan to previous LF, hashing line bytes backward on the way.
+    let i = lineEnd - 2;
+    let h = 0x811c9dc5;
+    while (i >= 0) {
+      const c = u[i];
+      if (c === 10) break;
+      h = Math.imul(h ^ c, 0x01000193);
+      i--;
+    }
+    const start = i + 1;
+    const len = lineEnd - 1 - start;
+    let isNew = false;
+    let slot = -1; // table slot to fill for a new len >= 4 line
+    if (len >= 1 && len <= 2) {
+      const idx = len === 1 ? u[start] : 256 + u[start] * 256 + u[start + 1];
+      if (small[idx] === 0) { small[idx] = 1; isNew = true; }
+    } else if (len === 3) {
+      const key = (u[start] << 16) | (u[start + 1] << 8) | u[start + 2];
+      const byteIdx = key >> 3;
+      const bit = 1 << (key & 7);
+      if ((bits3[byteIdx] & bit) === 0) { bits3[byteIdx] |= bit; isNew = true; }
+    } else { // len >= 4 (len 0 cannot occur, but routes here safely)
+      let idx = (h ^ (h >>> 16)) & mask;
+      for (;;) {
+        const v = table[idx];
+        if (v === 0) { isNew = true; slot = idx; break; }
+        const dest = v - 1;
+        let e = dest;
+        while (u[e] !== 10) e++;
+        if (e - dest === len) {
+          let same = true;
+          for (let t = 0; t < len; t++) {
+            if (u[dest + t] !== u[start + t]) { same = false; break; }
+          }
+          if (same) break; // duplicate
+        }
+        idx = (idx + 1) & mask;
       }
-      idx = (idx + 1) & mask;
+      if (isNew) {
+        if (count > cap * 0.7) {
+          table = grow(u, table);
+          cap = table.length;
+          mask = cap - 1;
+          slot = (h ^ (h >>> 16)) & mask; // known absent: find empty slot
+          while (table[slot] !== 0) slot = (slot + 1) & mask;
+        }
+        count++;
+      }
     }
-    if (!found) {
-      if (count >= growAt) throw "grow";
-      count++;
-      w -= len + 1;
-      for (let i = len; i >= 0; i--) buf[w + i] = buf[s + i];
-      offs[idx] = w;
-      hashes[idx] = h;
+    if (isNew) {
+      // Pack line + LF against the tail; dest >= start, so copying
+      // backward cannot clobber bytes not yet read.
+      const dest = write - (len + 1);
+      for (let t = len; t >= 0; t--) u[dest + t] = u[start + t];
+      if (slot >= 0) table[slot] = dest + 1;
+      write = dest;
     }
-    end = nl;
+    lineEnd = start;
   }
-  return w;
+  fs.writeFileSync(outPath, b.subarray(write));
 }
